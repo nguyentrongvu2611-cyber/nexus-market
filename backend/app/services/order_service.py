@@ -550,7 +550,7 @@ def complete_sub_order(
         )
 
     is_cod = parent.payment_method == "COD"
-    if not is_cod and parent.paid_at is None:
+    if not is_cod and parent.paid_at is None and getattr(parent, "status", None) != "PAID":
         raise APIError(
             "PARENT_NOT_PAID",
             "Đơn gốc chưa thanh toán, không thể hoàn tất.",
