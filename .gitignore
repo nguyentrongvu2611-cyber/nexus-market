@@ -1,0 +1,16 @@
+# Môi trường ảo & Thư viện
+venv/
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+
+# File cấu hình nhạy cảm & Build tạm
+.env
+backend/.env
+frontend/.env
+frontend/dist/
+
+# File dữ liệu CSV thô dung lượng lớn (giữ lại nexus_kaggle_kb.json)
+backend/scripts/*Bitext*.csv
+*.log
