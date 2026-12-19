@@ -440,7 +440,8 @@ def withdraw_customer_wallet(
         )
 
     # Khóa dòng User để chống rút tiền đúp khi gửi request song song
-    from app.models.auth import User
+    from app.models.identity import User
+    db.commit()
     db.scalar(select(User).where(User.id == ctx.user_id).with_for_update())
 
     # Kiểm tra số dư khả dụng hiện tại
