@@ -76,6 +76,92 @@ def checkout(
     ctx: UserContext = Depends(require_customer),
     db: Session = Depends(get_db),
 ):
+    pay_method = str(getattr(payload, "payment_method", "") or "").upper()
+    MAX_ITEM_QTY = 20
+    MAX_TOTAL_ORDER_QTY = 20 if pay_method == "COD" else 50
+
+    total_qty = 0
+    for it in getattr(payload, "items", []) or []:
+        qty = int(getattr(it, "quantity", 0) or 0)
+        if qty < 1 or qty > MAX_ITEM_QTY:
+            raise APIError(
+                "MAX_QUANTITY_EXCEEDED",
+                f"Mỗi lần đặt hàng chỉ cho phép tối đa {MAX_ITEM_QTY} sản phẩm cho mỗi mặt hàng.",
+                status_code=400,
+            )
+        total_qty += qty
+    if total_qty > MAX_TOTAL_ORDER_QTY:
+        raise APIError(
+            "MAX_ORDER_QUANTITY_EXCEEDED",
+            f"Tổng số lượng sản phẩm trong một lần đặt tối đa là {MAX_TOTAL_ORDER_QTY} món (20 món với COD, 50 món với Ví Nexus).",
+            status_code=400,
+        )
+
+    # Nghiệp vụ Anti-Spam & Anti-Hoarding (chống tách đơn gom hàng / khóa kho ảo)
+    from datetime import timedelta
+    from sqlalchemy import text as _sql_text
+
+    # 1. Giới hạn tốc độ tạo đơn: tối đa 3 đơn trong 5 phút
+    five_mins_ago = utcnow() - timedelta(minutes=5)
+    recent_orders_cnt = db.execute(
+        _sql_text('''
+            SELECT COUNT(*) FROM parent_orders
+            WHERE customer_id = :cid
+              AND created_at >= :since
+              AND UPPER(COALESCE(status, '')) NOT IN ('CANCELLED', 'CANCELED')
+        '''),
+        {"cid": ctx.user_id, "since": five_mins_ago},
+    ).scalar() or 0
+    if int(recent_orders_cnt) >= 3:
+        raise APIError(
+            "ORDER_RATE_LIMIT_EXCEEDED",
+            "Bạn thao tác đặt hàng quá nhanh (tối đa 3 đơn trong 5 phút). Vui lòng thử lại sau ít phút.",
+            status_code=429,
+        )
+
+    # 2. Tổng số lượng sản phẩm đang chờ xử lý/giao trên toàn tài khoản không vượt 60 món
+    active_qty = db.execute(
+        _sql_text('''
+            SELECT COALESCE(SUM(oi.quantity), 0)
+            FROM order_items oi
+            JOIN sub_orders so ON so.id = oi.sub_order_id
+            JOIN parent_orders po ON po.id = so.parent_order_id
+            WHERE po.customer_id = :cid
+              AND UPPER(COALESCE(so.status, '')) NOT IN ('COMPLETED', 'DELIVERED', 'CANCELLED', 'CANCELED', 'REFUNDED')
+        '''),
+        {"cid": ctx.user_id},
+    ).scalar() or 0
+    if int(active_qty) + total_qty > 60:
+        raise APIError(
+            "ACTIVE_ORDER_QUOTA_EXCEEDED",
+            "Tài khoản của bạn đang có quá nhiều sản phẩm chờ giao (tối đa 60 món). Nếu cần mua sỉ số lượng lớn, vui lòng bấm 'Chat với Shop'.",
+            status_code=400,
+        )
+
+    # 3. Nếu chọn thanh toán COD: tối đa 2 đơn COD đang treo và tổng không quá 20 món COD
+    pay_method = str(getattr(payload, "payment_method", "") or "").upper()
+    if pay_method == "COD":
+        cod_stats = db.execute(
+            _sql_text('''
+                SELECT COUNT(DISTINCT po.id) AS order_cnt, COALESCE(SUM(oi.quantity), 0) AS item_cnt
+                FROM parent_orders po
+                JOIN sub_orders so ON so.parent_order_id = po.id
+                JOIN order_items oi ON oi.sub_order_id = so.id
+                WHERE po.customer_id = :cid
+                  AND UPPER(COALESCE(po.payment_method, '')) = 'COD'
+                  AND UPPER(COALESCE(so.status, '')) NOT IN ('COMPLETED', 'DELIVERED', 'CANCELLED', 'CANCELED', 'REFUNDED')
+            '''),
+            {"cid": ctx.user_id},
+        ).mappings().first()
+        cod_orders = int((cod_stats or {}).get("order_cnt") or 0)
+        cod_items = int((cod_stats or {}).get("item_cnt") or 0)
+        if cod_orders >= 2 or (cod_items + total_qty) > 20:
+            raise APIError(
+                "COD_LIMIT_EXCEEDED",
+                "Đơn thanh toán khi nhận hàng (COD) chỉ hỗ trợ tối đa 2 đơn và 20 sản phẩm đang chờ giao. Vui lòng hoàn tất đơn cũ hoặc chọn thanh toán trả trước qua Ví Nexus.",
+                status_code=400,
+            )
+
     result = checkout_service.create_order(
         db=db,
         customer=ctx.user,
@@ -103,6 +189,7 @@ def _to_summary(
     previews = [
         OrderItemPreview(
             id=it.id,
+            product_id=it.product_id,
             product_name=it.product_name_snapshot,
             sku=it.sku_snapshot,
             unit_price_amount=it.unit_price_amount,
@@ -221,7 +308,13 @@ def get_customer_wallet(
             and parent.customer_id == ctx.user_id
             and amt > 0
         )
-        if not (is_withdraw or is_deposit or is_refund):
+        is_wallet_pay = bool(
+            parent
+            and parent.customer_id == ctx.user_id
+            and parent.payment_method == "NEXUS_WALLET"
+            and amt < 0
+        )
+        if not (is_withdraw or is_deposit or is_refund or is_wallet_pay):
             continue
 
         available_balance += amt
@@ -233,11 +326,16 @@ def get_customer_wallet(
         if sub:
             seen_sub_ids.add(sub.id)
 
+        tx_type = (
+            "DEPOSIT_IN"
+            if is_deposit
+            else ("REFUND_IN" if amt > 0 else ("PAYMENT_OUT" if is_wallet_pay else "WITHDRAW_OUT"))
+        )
         history.append(
             {
                 "id": f"LED-{led.id}",
-                "type": "DEPOSIT_IN" if is_deposit else ("REFUND_IN" if amt > 0 else "WITHDRAW_OUT"),
-                "reference_type": "WALLET_DEPOSIT" if is_deposit else None,
+                "type": tx_type,
+                "reference_type": "WALLET_DEPOSIT" if is_deposit else ("ORDER_PAYMENT" if is_wallet_pay else None),
                 "sub_order_number": (
                     "Nạp tiền Ví Nexus"
                     if is_deposit
@@ -251,7 +349,15 @@ def get_customer_wallet(
                 "shop_name": sub.shop.name if (sub and sub.shop) else "Ví Nexus Market",
                 "amount": amt,
                 "description": led.description
-                or ("Hoàn tiền vào Ví Nexus" if amt > 0 else "Rút tiền về tài khoản ngân hàng"),
+                or (
+                    "Hoàn tiền vào Ví Nexus"
+                    if amt > 0
+                    else (
+                        f"Thanh toán đơn {parent.order_number} bằng Ví Nexus"
+                        if is_wallet_pay and parent
+                        else "Rút tiền về tài khoản ngân hàng"
+                    )
+                ),
                 "payment_method": parent.payment_method if parent else "BANK_TRANSFER",
                 "created_at": led.created_at.isoformat() if led.created_at else None,
             }
@@ -332,6 +438,10 @@ def withdraw_customer_wallet(
             "Vui lòng chọn hoặc nhập tài khoản ngân hàng nhận tiền.",
             status_code=400,
         )
+
+    # Khóa dòng User để chống rút tiền đúp khi gửi request song song
+    from app.models.auth import User
+    db.scalar(select(User).where(User.id == ctx.user_id).with_for_update())
 
     # Kiểm tra số dư khả dụng hiện tại
     wallet_res = get_customer_wallet(ctx=ctx, db=db)

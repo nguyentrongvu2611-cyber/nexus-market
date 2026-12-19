@@ -150,11 +150,18 @@ def admin_list_payouts(
     if status:
         stmt = stmt.where(Payout.status == status)
     rows = db.scalars(stmt).all()
+    from app.models.marketplace import Shop
+    shop_ids = list({p.shop_id for p in rows})
+    shop_map = {}
+    if shop_ids:
+        for s in db.scalars(select(Shop).where(Shop.id.in_(shop_ids))).all():
+            shop_map[s.id] = s.name
     return SuccessEnvelope(
         data=[
             {
                 "id": p.id,
                 "shop_id": p.shop_id,
+                "shop_name": shop_map.get(p.shop_id) or f"Shop #{p.shop_id}",
                 "amount": p.amount,
                 "status": p.status,
                 "bank_account_snapshot": p.bank_account_snapshot,
@@ -219,34 +226,32 @@ def admin_approve_payout(
     return SuccessEnvelope(data={"message": "Đã duyệt chi trả thành công."})
 
 
-@router.get("/seller/ledgers")
-def get_seller_ledgers(
-    limit: int = 50,
-    ctx: UserContext = Depends(require_seller),
+@router.post("/admin/payouts/{payout_id}/reject")
+def admin_reject_payout(
+    payout_id: int,
     db: Session = Depends(get_db),
+    admin=Depends(require_admin),
 ):
-    rows = db.scalars(
-        select(TransactionLedger)
-        .where(TransactionLedger.shop_id == ctx.shop.id)
-        .order_by(TransactionLedger.id.desc())
-        .limit(min(limit, 100))
-    ).all()
-    return SuccessEnvelope(
-        data=[
-            {
-                "id": l.id,
-                "journal_id": l.journal_id,
-                "entry_type": l.entry_type,
-                "account_type": l.account_type,
-                "sub_order_id": l.sub_order_id,
-                "payout_id": l.payout_id,
-                "amount": l.amount,
-                "description": l.description,
-                "created_at": l.created_at.isoformat() if l.created_at else None,
-            }
-            for l in rows
-        ]
+    payout = db.scalar(
+        select(Payout).where(Payout.id == payout_id).with_for_update()
     )
+    if not payout or payout.status != "REQUESTED":
+        raise HTTPException(
+            status_code=400, detail="Yêu cầu rút tiền không hợp lệ hoặc đã được xử lý."
+        )
+    sb = db.scalar(
+        select(ShopBalance)
+        .where(ShopBalance.shop_id == payout.shop_id)
+        .with_for_update()
+    )
+    if sb:
+        sb.available_amount += payout.amount
+        sb.version += 1
+    payout.status = "REJECTED"
+    payout.processed_at = utcnow()
+    db.commit()
+    return SuccessEnvelope(data={"message": "Đã từ chối yêu cầu rút tiền và hoàn lại số dư khả dụng cho Shop."})
+
 
 @router.get("/seller/ledgers")
 def get_seller_ledgers(
