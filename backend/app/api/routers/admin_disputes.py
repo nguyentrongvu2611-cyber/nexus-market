@@ -137,10 +137,16 @@ def resolve_dispute(
     if action not in ["REFUND", "REJECT", "SHARE", "RETURN_APPROVED"]:
         raise HTTPException(400, "Hành động phán quyết không hợp lệ.")
 
-    raw_id = int(dispute_id.replace("DSP-", ""))
+    normalized_id = dispute_id.removeprefix("DSP-").strip()
+    if not normalized_id.isdigit():
+        raise HTTPException(400, "Mã hồ sơ khiếu nại không hợp lệ.")
+    raw_id = int(normalized_id)
+
     req = db.get(ReturnRequest, raw_id)
     if not req:
         raise HTTPException(404, "Hồ sơ khiếu nại không tồn tại.")
+    if req.status in ("APPROVED", "REJECTED", "RESOLVED", "CLOSED"):
+        raise HTTPException(400, "Hồ sơ khiếu nại này đã được phán quyết trước đó.")
 
     sub = db.get(SubOrder, req.sub_order_id)
     if not sub:
@@ -154,20 +160,31 @@ def resolve_dispute(
     if action == "REFUND":
         req.status = "APPROVED"
         req.resolution_note = (
-            "Admin phán quyết: Chấp thuận hoàn trả 100%. Đã tạo yêu cầu thu hồi hàng hoàn — tiền sẽ hoàn tự động ngay khi Shop nhận lại hàng."
+            "Admin phán quyết: Chấp thuận hoàn tiền khiếu nại và ghi nhận bút toán hoàn tiền trên sổ cái."
         )
-        # Giữ RETURN_REQUESTED để chờ shipper lấy hàng hoàn về Shop xác nhận
-        sub.status = "RETURN_REQUESTED"
+        sub.status = "REFUNDED"
 
-        if parent and parent.payment_status == "PAID" and dispute_amount > 0:
+        if parent and parent.payment_status in ("PAID", "PARTIALLY_REFUNDED") and dispute_amount > 0:
             payment = (
                 db.query(Payment)
-                .filter(Payment.parent_order_id == parent.id)
+                .filter(
+                    Payment.parent_order_id == parent.id,
+                    Payment.status == "SUCCEEDED",
+                )
+                .order_by(Payment.id.desc())
                 .first()
             )
             if payment:
-                db.add(
-                    Refund(
+                existing_refund = (
+                    db.query(Refund)
+                    .filter(
+                        Refund.sub_order_id == sub.id,
+                        Refund.status == "SUCCEEDED",
+                    )
+                    .first()
+                )
+                if existing_refund is None:
+                    refund_obj = Refund(
                         payment_id=payment.id,
                         sub_order_id=sub.id,
                         amount=dispute_amount,
@@ -175,29 +192,32 @@ def resolve_dispute(
                         reason_code=req.reason_type,
                         processed_at=now,
                     )
-                )
-            post_journal(
-                db,
-                lines=[
-                    LedgerLine(
-                        entry_type="DISPUTE_REFUND",
-                        account_type="ESCROW",
-                        amount=-dispute_amount,
-                        parent_order_id=parent.id,
-                        sub_order_id=sub.id,
-                        description=f"Hoàn tiền tranh chấp DSP-{req.id} cho khách",
-                    ),
-                    LedgerLine(
-                        entry_type="DISPUTE_REFUND",
-                        account_type="EXTERNAL_CUSTOMER",
-                        amount=dispute_amount,
-                        parent_order_id=parent.id,
-                        sub_order_id=sub.id,
-                        description=f"Khách nhận hoàn tiền tranh chấp DSP-{req.id}",
-                    ),
-                ],
-                idempotency_prefix=f"dispute-refund:{req.id}",
-            )
+                    db.add(refund_obj)
+                    db.flush()
+                    post_journal(
+                        db,
+                        lines=[
+                            LedgerLine(
+                                entry_type="DISPUTE_REFUND",
+                                account_type="ESCROW",
+                                amount=-dispute_amount,
+                                parent_order_id=parent.id,
+                                sub_order_id=sub.id,
+                                refund_id=refund_obj.id,
+                                description=f"Hoàn tiền tranh chấp DSP-{req.id} cho khách",
+                            ),
+                            LedgerLine(
+                                entry_type="DISPUTE_REFUND",
+                                account_type="EXTERNAL_CUSTOMER",
+                                amount=dispute_amount,
+                                parent_order_id=parent.id,
+                                sub_order_id=sub.id,
+                                refund_id=refund_obj.id,
+                                description=f"Khách nhận hoàn tiền tranh chấp DSP-{req.id}",
+                            ),
+                        ],
+                        idempotency_prefix=f"dispute-refund:{req.id}:{sub.id}",
+                    )
             if comm and sub.status == "REFUNDED":
                 comm.status = "REVERSED"
                 comm.reversed_at = now
@@ -260,6 +280,9 @@ def resolve_dispute(
             post_journal(
                 db, lines=lines, idempotency_prefix=f"dispute-share:{req.id}"
             )
+        if comm:
+            comm.status = "REVERSED"
+            comm.reversed_at = now
 
     elif action == "REJECT":
         req.status = "REJECTED"

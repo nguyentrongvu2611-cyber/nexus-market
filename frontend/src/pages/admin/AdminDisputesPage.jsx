@@ -86,7 +86,9 @@ export default function AdminDisputesPage() {
     }
   };
 
-  const ReputationBadge = ({ tier, returnRate, totalOrders }) => {
+  const ReputationBadge = ({ tier, returnRate, return_rate, totalOrders, total_orders }) => {
+    const ordersVal = totalOrders ?? total_orders ?? 0;
+    const rateVal = returnRate ?? return_rate ?? '0%';
     const configs = {
       VIP: {
         icon: ShieldCheck,
@@ -113,7 +115,7 @@ export default function AdminDisputesPage() {
         <div>
           <div className="font-bold text-xs">{cfg.label}</div>
           <div className="text-[11px] opacity-80">
-            Đã mua: {totalOrders} | Tỷ lệ hoàn: {returnRate}
+            Đã mua: {ordersVal} đơn | Tỷ lệ hoàn: {rateVal}
           </div>
         </div>
       </div>
